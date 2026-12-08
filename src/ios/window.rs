@@ -16,11 +16,11 @@ use crate::fling_guard::FlingGuard;
 use crate::frame_demand::FrameDemand;
 
 use gpui::{
-    point, px, size, AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTextureKind, AtlasTile,
-    Bounds, Capslock, DevicePixels, DispatchEventResult, GpuSpecs, Modifiers, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PromptButton, PromptLevel, RequestFrameOptions, Scene, Size, TileId, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams, WindowVisibility,
+    px, size, AnyWindowHandle, Bounds, Capslock, DevicePixels, DispatchEventResult, GpuSpecs,
+    Modifiers, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, Scene, Size,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
+    WindowVisibility,
 };
 use gpui_wgpu::{GpuContext, WgpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use objc2::encode::{Encode, Encoding, RefEncode};
@@ -1584,7 +1584,7 @@ impl PlatformWindow for IosWindow {
         } else {
             // Fallback: return a dummy atlas so GPUI doesn't panic before
             // the renderer is initialised.
-            Arc::new(FallbackAtlas::new())
+            Arc::new(gpui::HeadlessAtlas::default())
         }
     }
 
@@ -1603,74 +1603,5 @@ impl PlatformWindow for IosWindow {
 
     fn update_ime_position(&self, _bounds: Bounds<Pixels>) {
         // iOS handles IME positioning automatically
-    }
-}
-
-// ── Fallback atlas ────────────────────────────────────────────────────────────
-
-/// A minimal fallback `PlatformAtlas` used until a real Blade/Metal renderer is
-/// wired up.  It records tiles in memory but does not upload texture data to the
-/// GPU — just enough to satisfy GPUI's atlas queries without panicking.
-struct FallbackAtlas {
-    state: Mutex<FallbackAtlasState>,
-}
-
-struct FallbackAtlasState {
-    next_id: u32,
-    tiles: HashMap<AtlasKey, AtlasTile>,
-}
-
-impl FallbackAtlas {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(FallbackAtlasState {
-                next_id: 1,
-                tiles: HashMap::new(),
-            }),
-        }
-    }
-}
-
-impl PlatformAtlas for FallbackAtlas {
-    fn get_or_insert_with<'a>(
-        &self,
-        key: AtlasKey,
-        build: &mut dyn FnMut() -> anyhow::Result<
-            Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
-        >,
-    ) -> anyhow::Result<Option<AtlasTile>> {
-        let mut state = self.state.lock();
-
-        if let Some(tile) = state.tiles.get(&key) {
-            return Ok(Some(tile.clone()));
-        }
-
-        let data = build()?;
-        if let Some((size, _pixels)) = data {
-            let id = state.next_id;
-            state.next_id += 1;
-
-            let tile = AtlasTile {
-                texture_id: AtlasTextureId {
-                    index: 0,
-                    kind: AtlasTextureKind::Monochrome,
-                },
-                tile_id: TileId(id),
-                padding: 0,
-                bounds: Bounds {
-                    origin: point(DevicePixels(0), DevicePixels(0)),
-                    size,
-                },
-            };
-
-            state.tiles.insert(key, tile.clone());
-            Ok(Some(tile))
-        } else {
-            Ok(None)
-        }
-    }
-
-    fn remove(&self, key: &AtlasKey) {
-        self.state.lock().tiles.remove(key);
     }
 }

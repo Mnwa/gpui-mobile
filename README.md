@@ -18,13 +18,13 @@ Implements the `gpui::Platform` trait for mobile targets, following the same arc
 ## GPUI pre-release dependencies
 
 This fork publishes as `gpui-pre-mobile` and uses the crates.io GPUI snapshots
-from GPUI Kit. Version `0.1.0` targets `gpui-pre` and `gpui-pre-wgpu` **0.3.14**.
+from GPUI Kit. Version `0.1.0` targets `gpui-pre` and `gpui-pre-wgpu` **0.3.16**.
 Both are pinned together so the platform, renderer, and application share the
 same GPUI types. No Zed Git checkout or consumer Cargo patches are needed.
 
 ```toml
 [dependencies]
-gpui = { package = "gpui-pre", version = "=0.3.14", default-features = false }
+gpui = { package = "gpui-pre", version = "=0.3.16", default-features = false }
 gpui-mobile = { package = "gpui-pre-mobile", version = "0.1.0" }
 ```
 
@@ -96,14 +96,21 @@ window drawn into a texture instead of onto the screen, for turning a view into
 an image (a share card, a long screenshot):
 
 ```rust
-// Open with the view to capture, then render from an async task
-// (`render` drives the window's own frame callbacks, which borrow the `App`).
-let window = OffscreenWindow::open(size(px(390.), px(844.)), 3.0, WindowAppearance::Light, cx, |window, cx| {
-    cx.new(|cx| MyView::new(window, cx))
-})?;
-window.layout(size(px(390.), px(844.)))?; // lay out without reading pixels back, e.g. to measure content
-let image = window.render(size(px(390.), content_height))?; // image::RgbaImage
-window.close(cx);
+// Like `cx.open_window`, `open` creates the window in a task; render from an
+// async task too (`render` drives the window's own frame callbacks, which borrow the `App`).
+cx.spawn(async move |cx| {
+    let window = cx
+        .update(|cx| {
+            OffscreenWindow::open(size(px(390.), px(844.)), 3.0, WindowAppearance::Light, cx, |window, cx| {
+                cx.new(|cx| MyView::new(window, cx))
+            })
+        })
+        .await?;
+    window.layout(size(px(390.), px(844.)))?; // lay out without reading pixels back, e.g. to measure content
+    let image = window.render(size(px(390.), content_height))?; // image::RgbaImage
+    cx.update(|cx| window.close(cx));
+    anyhow::Ok(image)
+})
 ```
 
 Dropping an `OffscreenWindow` without calling `close` (for example when the task
@@ -114,7 +121,7 @@ frame and the glyph and image tiles the offscreen windows uploaded are released.
 
 It needs `gpui-pre-wgpu`'s headless renderer, which upstream only builds for
 tests and benchmarks and which picks a Vulkan/GL device that iOS lacks. This
-repository vendors `gpui-pre-wgpu` 0.3.14 with that renderer behind an
+repository vendors `gpui-pre-wgpu` 0.3.16 with that renderer behind an
 `offscreen` feature, a constructor that takes the wgpu instance, and methods
 that release its render target and clear its sprite atlas
 (`vendor/gpui-pre-wgpu`). An application enabling `offscreen` must patch it the

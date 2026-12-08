@@ -565,6 +565,9 @@ fn on_surface_created(
         }
         _ => log::warn!("gpui-main: no on_open_window callback; host {host} stays blank"),
     }
+    // `cx.open_window` only queues the window's creation: run it now, while the
+    // pending window still names this host's surface.
+    platform.flush_main_thread_tasks();
     // Not consumed (no callback, or it opened nothing) — do not leave it for the next
     // `cx.open_window`, whoever that turns out to be.
     platform.take_pending_window();

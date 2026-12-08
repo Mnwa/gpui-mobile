@@ -205,7 +205,7 @@ pub extern "C" fn gpui_ios_register_app() {
             let content = cx.new(|cx| screens::ai_chat::AiChat::new(window, cx));
             cx.new(|cx| gpui_kit::component::Root::new(content, window, cx))
         })
-        .expect("open embedded Markdown view");
+        .detach_and_log_err(cx);
     }));
 }
 
@@ -270,16 +270,17 @@ fn open_main_window(cx: &mut App) {
         .unwrap_or(initial_screen);
     log::info!("Initial screen: {:?}", initial_screen);
 
-    match cx.open_window(
+    let open = cx.open_window(
         WindowOptions {
             window_bounds: None,
             ..Default::default()
         },
-        |window, cx| {
+        move |window, cx| {
             let router = cx.new(|_| Router::with_initial_screen(initial_screen));
             cx.new(|cx| gpui_kit::component::Root::new(router, window, cx))
         },
-    ) {
+    );
+    cx.spawn(async move |_| match open.await {
         Ok(_handle) => {
             #[cfg(target_os = "android")]
             log::info!("cx.open_window succeeded — Router is live");
@@ -291,7 +292,8 @@ fn open_main_window(cx: &mut App) {
             #[cfg(target_os = "ios")]
             eprintln!("cx.open_window failed: {_e:#}");
         }
-    }
+    })
+    .detach();
 
     cx.activate(true);
 }

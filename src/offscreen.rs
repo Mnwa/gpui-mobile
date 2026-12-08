@@ -16,6 +16,7 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     rc::Rc,
     sync::Arc,
 };
@@ -25,17 +26,21 @@ use gpui::{
     point, px, AnyWindowHandle, App, AppContext as _, AsyncApp, Bounds, Capslock, DevicePixels,
     DispatchEventResult, Entity, GpuSpecs, Modifiers, Pixels, PlatformAtlas, PlatformDisplay,
     PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, PromptLevel, Render,
-    RequestFrameOptions, Scene, Size, Window, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowHandle, WindowOptions, WindowParams, WindowVisibility,
+    RequestFrameOptions, Scene, Size, Task, TitlebarOptions, Window, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowHandle, WindowOptions,
+    WindowParams, WindowVisibility,
 };
 use gpui_wgpu::WgpuHeadlessRenderer;
 pub use image::RgbaImage;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
 thread_local! {
-    /// Set by [`OffscreenWindow::open`] for the platform's `open_window` call it
-    /// makes, which then answers with an [`OffscreenPlatformWindow`].
-    static PENDING: RefCell<Option<Rc<RefCell<State>>>> = const { RefCell::new(None) };
+    /// Windows [`OffscreenWindow::open`] asked GPUI for, by the id in their title.
+    /// GPUI calls the platform's `open_window` from a later task, so the title is
+    /// what tells it which request (if any) it is answering.
+    static PENDING: RefCell<BTreeMap<u64, Rc<RefCell<State>>>> =
+        const { RefCell::new(BTreeMap::new()) };
+    static NEXT_PENDING_ID: Cell<u64> = const { Cell::new(0) };
     static RENDERER: RefCell<Option<Rc<RefCell<WgpuHeadlessRenderer>>>> =
         const { RefCell::new(None) };
     /// Offscreen platform windows GPUI has not dropped yet.
@@ -58,14 +63,20 @@ pub struct OffscreenWindow<V> {
 impl<V: Render + 'static> OffscreenWindow<V> {
     /// Opens a window of `size` logical pixels drawn at `scale_factor` device
     /// pixels per logical pixel, with `build` creating its root view.
+    ///
+    /// Like `cx.open_window`, the window is created by a task: await it before
+    /// rendering.
     pub fn open(
         size: Size<Pixels>,
         scale_factor: f32,
         appearance: WindowAppearance,
         cx: &mut App,
-        build: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
-    ) -> Result<Self> {
-        let renderer = renderer()?;
+        build: impl FnOnce(&mut Window, &mut App) -> Entity<V> + 'static,
+    ) -> Task<Result<Self>> {
+        let renderer = match renderer() {
+            Ok(renderer) => renderer,
+            Err(err) => return Task::ready(Err(err)),
+        };
         let sprite_atlas = renderer.borrow().sprite_atlas();
         let state = Rc::new(RefCell::new(State {
             bounds: Bounds::new(Point::default(), size),
@@ -79,23 +90,30 @@ impl<V: Render + 'static> OffscreenWindow<V> {
             read_back: false,
             image: None,
         }));
-        PENDING.with(|pending| *pending.borrow_mut() = Some(state.clone()));
+        let pending = Pending::new(state.clone());
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),
                 size,
             ))),
+            titlebar: Some(TitlebarOptions {
+                title: Some(pending.title().into()),
+                ..Default::default()
+            }),
             focus: false,
             show: false,
             ..Default::default()
         };
-        let handle = cx.open_window(options, build);
-        // `open_window` takes it on success; clear it if the platform never got that far.
-        PENDING.with(|pending| pending.borrow_mut().take());
-        Ok(Self {
-            handle: handle?,
-            state,
-            close_on_drop: Some(cx.to_async()),
+        let open = cx.open_window(options, build);
+        cx.spawn(async move |cx| {
+            let handle = open.await;
+            // `open_window` takes it on success; clear it if the platform never got that far.
+            drop(pending);
+            Ok(Self {
+                handle: handle?,
+                state,
+                close_on_drop: Some(cx.clone()),
+            })
         })
     }
 
@@ -194,11 +212,45 @@ impl<V> Drop for OffscreenWindow<V> {
 }
 
 /// Answers the platform's `open_window` with an offscreen window when
-/// [`OffscreenWindow::open`] asked for one.
-pub(crate) fn take_pending(_params: &WindowParams) -> Option<Box<dyn PlatformWindow>> {
-    let state = PENDING.with(|pending| pending.borrow_mut().take())?;
+/// [`OffscreenWindow::open`] asked for this one.
+pub(crate) fn take_pending(params: &WindowParams) -> Option<Box<dyn PlatformWindow>> {
+    let id = Pending::id_from_title(params.titlebar.as_ref()?.title.as_deref()?)?;
+    let state = PENDING.with(|pending| pending.borrow_mut().remove(&id))?;
     OPEN_WINDOWS.with(|open| open.set(open.get() + 1));
     Some(Box::new(OffscreenPlatformWindow(state)))
+}
+
+/// An entry in [`PENDING`], removed when dropped: once the window has opened, or
+/// when the task opening it fails or is cancelled.
+struct Pending(u64);
+
+impl Pending {
+    const TITLE_PREFIX: &str = "gpui-mobile offscreen window ";
+
+    fn new(state: Rc<RefCell<State>>) -> Self {
+        let id = NEXT_PENDING_ID.with(|next| {
+            let id = next.get();
+            next.set(id + 1);
+            id
+        });
+        PENDING.with(|pending| pending.borrow_mut().insert(id, state));
+        Self(id)
+    }
+
+    fn title(&self) -> String {
+        format!("{}{}", Self::TITLE_PREFIX, self.0)
+    }
+
+    fn id_from_title(title: &str) -> Option<u64> {
+        title.strip_prefix(Self::TITLE_PREFIX)?.parse().ok()
+    }
+}
+
+impl Drop for Pending {
+    fn drop(&mut self) {
+        // `try_with`: a task can be dropped while the thread's locals are torn down.
+        let _ = PENDING.try_with(|pending| pending.borrow_mut().remove(&self.0));
+    }
 }
 
 fn renderer() -> Result<Rc<RefCell<WgpuHeadlessRenderer>>> {

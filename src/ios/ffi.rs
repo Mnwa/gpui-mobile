@@ -13,7 +13,7 @@
 //! gpui_ios_request_frame(ptr)  // called every CADisplayLink tick; returns whether GPUI wants another
 //! ```
 
-use gpui::{App, AppContext, Application, RequestFrameOptions, WindowOptions};
+use gpui::{App, AppContext, Application, RequestFrameOptions, TaskExt as _, WindowOptions};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::OnceLock;
@@ -577,7 +577,7 @@ pub fn run_app() {
                 },
                 |_, cx| cx.new(|_| gpui::Empty),
             )
-            .expect("Failed to open default window");
+            .detach_and_log_err(cx);
             cx.activate(true);
         }
     });
@@ -594,6 +594,10 @@ pub fn run_app() {
             callback();
         }
     }
+
+    // `cx.open_window` only queues the window's creation; create it now, so hosts
+    // calling `gpui_ios_get_window` right after this returns find it.
+    super::flush_main_thread_tasks();
 }
 
 // Embedded mode is configured on the UIKit main thread before startup.

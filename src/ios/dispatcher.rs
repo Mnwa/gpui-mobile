@@ -8,7 +8,8 @@
 #![allow(non_snake_case)]
 
 use gpui::{PlatformDispatcher, Priority, RunnableVariant};
-use std::thread;
+use parking_lot::Mutex;
+use std::{collections::VecDeque, thread};
 
 use objc2::runtime::Bool;
 use objc2::{class, msg_send};
@@ -55,6 +56,35 @@ fn priority_to_gcd(priority: Priority) -> i64 {
 
 pub(crate) struct IosDispatcher;
 
+/// Main-thread runnables in the order they were dispatched. GCD's main queue only
+/// wakes the main thread to run the next one, so [`flush_main_thread_tasks`] can
+/// also run them synchronously.
+static MAIN_THREAD_TASKS: Mutex<VecDeque<RunnableVariant>> = Mutex::new(VecDeque::new());
+
+/// Run every main-thread runnable dispatched so far, and those they dispatch.
+///
+/// Since gpui 0.3.16 `cx.open_window` creates the window in a main-thread task, so
+/// [`super::ffi::run_app`] calls this before returning: hosts read the window back
+/// with `gpui_ios_get_window` right after. Call it on the main thread, outside any
+/// GPUI update.
+pub(crate) fn flush_main_thread_tasks() {
+    loop {
+        // Bind first: a guard in the `while let` scrutinee would be held while the
+        // runnable runs, and deadlock when it dispatches another.
+        let runnable = MAIN_THREAD_TASKS.lock().pop_front();
+        let Some(runnable) = runnable else { break };
+        runnable.run();
+    }
+}
+
+unsafe extern "C" fn run_next_main_thread_task(_context: *mut c_void) {
+    // Pop under the lock but run outside it: the runnable may dispatch more.
+    let runnable = MAIN_THREAD_TASKS.lock().pop_front();
+    if let Some(runnable) = runnable {
+        runnable.run();
+    }
+}
+
 impl PlatformDispatcher for IosDispatcher {
     fn is_main_thread(&self) -> bool {
         unsafe {
@@ -75,9 +105,15 @@ impl PlatformDispatcher for IosDispatcher {
     }
 
     fn dispatch_on_main_thread(&self, runnable: RunnableVariant, _priority: Priority) {
-        let context = runnable.into_raw().as_ptr() as *mut c_void;
+        MAIN_THREAD_TASKS.lock().push_back(runnable);
+        // One wake-up per runnable; a wake-up finding the queue already drained by
+        // `flush_main_thread_tasks` does nothing.
         unsafe {
-            dispatch_async_f(dispatch_get_main_queue(), context, Some(trampoline));
+            dispatch_async_f(
+                dispatch_get_main_queue(),
+                std::ptr::null_mut(),
+                Some(run_next_main_thread_task),
+            );
         }
     }
 
