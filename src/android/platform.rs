@@ -1053,7 +1053,9 @@ impl AndroidPlatform {
     /// Should be called from the native-activity main loop on every iteration
     /// to process delayed background tasks.
     pub fn tick(&self) {
-        self.state.lock().dispatcher.tick();
+        // Outside the lock, like the flush below.
+        let dispatcher = self.state.lock().dispatcher.clone();
+        dispatcher.tick();
     }
 
     /// When the next delayed background task is due; the main loop sleeps
@@ -1065,8 +1067,13 @@ impl AndroidPlatform {
     /// Drain all pending main-thread tasks synchronously.
     ///
     /// Useful in headless tests where there is no real ALooper.
+    ///
+    /// The tasks run without the lock of the platform's state: a task may
+    /// call back into the platform, as GPUI's deferred `open_window` does,
+    /// and the lock is not reentrant.
     pub fn flush_main_thread_tasks(&self) {
-        self.state.lock().dispatcher.flush_main_thread_tasks();
+        let dispatcher = self.state.lock().dispatcher.clone();
+        dispatcher.flush_main_thread_tasks();
     }
 }
 
@@ -1859,6 +1866,25 @@ mod tests {
     fn flush_main_thread_tasks_no_panic() {
         // There are no tasks queued, so this should be a no-op.
         headless().flush_main_thread_tasks();
+    }
+
+    #[test]
+    fn a_main_thread_task_can_use_the_platform_while_tasks_are_flushed() {
+        // GPUI opens a window from a main-thread task, and opening one
+        // locks the platform's state: the flush must not hold that lock.
+        let platform = Arc::new(headless());
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = {
+            let platform = Arc::clone(&platform);
+            let ran = Arc::clone(&ran);
+            move || {
+                assert!(platform.primary_window().is_none());
+                ran.store(true, std::sync::atomic::Ordering::Release);
+            }
+        };
+        platform.foreground_executor().dispatch_on_main_thread(task);
+        platform.flush_main_thread_tasks();
+        assert!(ran.load(std::sync::atomic::Ordering::Acquire));
     }
 
     // ── tick ─────────────────────────────────────────────────────────────────
